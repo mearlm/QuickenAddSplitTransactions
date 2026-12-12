@@ -15,7 +15,10 @@ set textLines to paragraphs of fileText
 set csvRows to {}
 
 -- Pure AppleScript CSV parsing utility loop
+set sourceLineNum to 0
+
 repeat with aLine in textLines
+	set sourceLineNum to sourceLineNum + 1
 	set cleanLine to my trimText(aLine)
 	if (length of cleanLine > 0) and (character 1 of cleanLine is not "#") then
 		try
@@ -24,16 +27,10 @@ repeat with aLine in textLines
 			display dialog "🛑 CSV Parse Error:" & return & return & errMsg
 			return
 		end try
-		-- Excel exports the worksheet as a fixed-width 4-column CSV,
-		-- so shorter commands acquire trailing empty fields.
-		-- Remove only trailing empties; preserve intentional internal blanks.
-		repeat while (count of rowItems) > 1 and (item -1 of rowItems) is ""
-			set rowItems to items 1 thru -2 of rowItems
-		end repeat
 		if (count of rowItems) > 0 then
 			set firstField to item 1 of rowItems
 			
-			-- Ignore rows that normalize down to a single empty field
+			-- Ignore rows that were exported by Excel as ",,,"
 			if firstField is not "" then
 				copy rowItems to end of csvRows
 			end if
@@ -61,46 +58,54 @@ repeat with i from 1 to totalRows
 	set cmd to item 1 of currentRow
 	
 	if cmd is "NewTransaction" then
-		if (count of currentRow) is not 4 then
-			display dialog "🛑 Invalid NewTransaction row " & i & ": expected 4 fields, found " & (count of currentRow) & "."
+		
+		if (count of currentRow) is not 5 then
+			display dialog "🛑 Invalid NewTransaction row " & i & ¬
+				": expected 5 fields, found " & (count of currentRow) & "."
 			return
 		end if
+		
 		if isInsideTx then
-			-- Caught a new transaction starting before the previous one saved
-			display dialog "🛑 Preflight Validation Failed!" & return & return & "Transaction #" & txCount & " (" & currentTxDate & " - " & currentTxPayee & ") is missing a closing 'SaveTransaction' instruction row." buttons {"OK"} default button 1
+			display dialog "🛑 Preflight Validation Failed!" & return & return & ¬
+				"Transaction #" & txCount & " (" & currentTxDate & ¬
+				" - " & currentTxPayee & ¬
+				") is missing a closing 'SaveTransaction' instruction row."
 			return
 		end if
 		
 		set txCount to txCount + 1
 		set isInsideTx to true
+		
 		set currentTxDate to item 2 of currentRow
 		set currentTxPayee to item 3 of currentRow
-		set splitCount to 0
-		
-		-- Convert the expected string total to a clean real number for math validation
 		set expectedTotal to my cleanNumericString(item 4 of currentRow)
+		set currentTxMemo to item 5 of currentRow
+		
+		set splitCount to 0
 		set runningSplitSum to 0.0
 		
 	else if cmd is "Split" then
-		if (count of currentRow) is not 3 and (count of currentRow) is not 4 then
-			display dialog "🛑 Invalid Split row " & i & ": expected 3 or 4 fields."
+		
+		if (count of currentRow) is not 5 then
+			display dialog "🛑 Invalid Split row " & i & ¬
+				": expected 5 fields, found " & (count of currentRow) & "."
 			return
 		end if
+		
 		if not isInsideTx then
-			display dialog "🛑 Preflight Validation Failed!" & return & return & "Found an orphan 'Split' command at row " & i & " before any 'NewTransaction' block was declared." buttons {"OK"} default button 1
+			display dialog "🛑 Preflight Validation Failed!" & return & return & ¬
+				"Found an orphan 'Split' command at row " & i & ¬
+				" before any 'NewTransaction' block was declared."
 			return
 		end if
 		
 		set splitCount to splitCount + 1
 		
-		-- Find the split amount column (handles optional transfer strings smoothly)
-		if (count of currentRow) is equal to 4 then
-			set splitAmtStr to item 4 of currentRow
-		else
-			set splitAmtStr to item 3 of currentRow
-		end if
+		-- Fixed positions in v2
+		set splitAmtStr to item 3 of currentRow
 		
-		set runningSplitSum to runningSplitSum + (my cleanNumericString(splitAmtStr))
+		set runningSplitSum to runningSplitSum + ¬
+			(my cleanNumericString(splitAmtStr))
 		
 	else if cmd is "SaveTransaction" then
 		if splitCount is equal to 0 then
@@ -109,8 +114,16 @@ repeat with i from 1 to totalRows
 				") contains no Split instructions." buttons {"OK"} default button 1
 			return
 		end if
-		if (count of currentRow) is not 1 then
-			display dialog "🛑 Invalid SaveTransaction row " & i & ": expected 1 field."
+		if (count of currentRow) is not 5 then
+			display dialog "🛑 Invalid SaveTransaction row " & i & ": expected 5 fields."
+			return
+		end if
+		if (item 2 of currentRow) is not "" or ¬
+			(item 3 of currentRow) is not "" or ¬
+			(item 4 of currentRow) is not "" or ¬
+			(item 5 of currentRow) is not "" then
+			
+			display dialog "🛑 Invalid SaveTransaction row " & i & ": unexpected data in trailing fields."
 			return
 		end if
 		if not isInsideTx then
@@ -147,15 +160,16 @@ end if
 tell application "Quicken" to activate
 delay 1.0
 
-set isFirstSplit to true
-
 repeat with targetRow in csvRows
 	set commandType to item 1 of targetRow
 	
 	if commandType is "NewTransaction" then
+		
 		set txDate to item 2 of targetRow
 		set txPayee to item 3 of targetRow
 		set txAmount to item 4 of targetRow
+		set txMemo to item 5 of targetRow
+		
 		set isFirstSplit to true
 		
 		tell application "System Events"
@@ -168,11 +182,16 @@ repeat with targetRow in csvRows
 				keystroke txPayee
 				keystroke tab
 				delay 0.2
+				-- Skip unused transaction Category field
 				keystroke tab
 				delay 0.2
+				-- Skip unused transaction Transfer field
+				-- keystroke tab
+				delay 0.2
+				keystroke (my explicitlySignReversedAmount(txAmount))
 				keystroke tab
 				delay 0.2
-				keystroke txAmount
+				keystroke txMemo
 				delay 0.2
 				keystroke "s" using {command down, option down}
 				delay 0.8
@@ -182,14 +201,11 @@ repeat with targetRow in csvRows
 		end tell
 		
 	else if commandType is "Split" then
+		
 		set splitCategory to item 2 of targetRow
-		if (count of targetRow) is equal to 4 then
-			set splitTransfer to item 3 of targetRow
-			set splitAmount to item 4 of targetRow
-		else
-			set splitTransfer to ""
-			set splitAmount to item 3 of targetRow
-		end if
+		set splitAmount to item 3 of targetRow
+		set splitMemo to item 4 of targetRow
+		set splitTransfer to item 5 of targetRow
 		
 		tell application "System Events"
 			tell process "Quicken"
@@ -208,7 +224,10 @@ repeat with targetRow in csvRows
 				end if
 				keystroke tab
 				delay 0.2
-				keystroke splitAmount
+				keystroke (my explicitlySignReversedAmount(splitAmount))
+				keystroke tab
+				delay 0.2
+				keystroke splitMemo
 				delay 0.2
 			end tell
 		end tell
@@ -229,8 +248,6 @@ end repeat
 
 -- 4. AUTOMATED ARCHIVE CLEANUP (Fires only on successful data processing)
 set archiveStatus to "Instruction file archived successfully."
-
-(*
 try
 	set curDate to (current date)
 	set ymd to (year of curDate as text) & "-" & text -2 thru -1 of ("0" & (month of curDate as integer)) & "-" & text -2 thru -1 of ("0" & day of curDate)
@@ -252,20 +269,23 @@ try
 on error errMsg
 	set archiveStatus to "⚠️ Warning: transaction entry succeeded, but archiving failed: " & errMsg
 end try
-*)
-
 
 
 -- 5. SUCCESS NOTIFICATION
-display dialog "✅ Data entry automation sequence completed successfully!" & return scriptVersion & return & "Processed " & txCount & " transactions cleanly into your register. " & archiveStatus buttons {"Finished"} default button 1
+display dialog "✅ Data entry automation sequence completed successfully!" & return & return & "Processed " & txCount & " transactions cleanly into your register. " & archiveStatus buttons {"Finished"} default button 1
 
 
 ---------------------------------------------------------------------
 -- HELPER UTILITIES: Numerical Extraction & Text Logic
 ---------------------------------------------------------------------
 on cleanNumericString(valStr)
-	-- Strips quotes, currency symbols, and formatting commas safely
+	
 	set cleanStr to ""
+	set isAccountingNegative to false
+	
+	if valStr contains "(" and valStr contains ")" then
+		set isAccountingNegative to true
+	end if
 	
 	repeat with i from 1 to count of valStr
 		set c to character i of valStr
@@ -276,8 +296,41 @@ on cleanNumericString(valStr)
 	end repeat
 	
 	if cleanStr is "" then return 0.0
-	return cleanStr as real
+	
+	set resultValue to cleanStr as real
+	
+	if isAccountingNegative and resultValue > 0 then
+		set resultValue to -resultValue
+	end if
+	
+	return resultValue
+	
 end cleanNumericString
+
+on explicitlySignAmount(amountText)
+	set cleanValue to my cleanNumericString(amountText)
+	
+	if cleanValue > 0 then
+		return "+" & (cleanValue as text)
+	else if cleanValue < 0 then
+		return cleanValue as text
+	else
+		return "0"
+	end if
+end explicitlySignAmount
+
+on explicitlySignReversedAmount(amountText)
+	set cleanValue to my cleanNumericString(amountText)
+	set cleanValue to -cleanValue
+	
+	if cleanValue > 0 then
+		return "+" & (cleanValue as text)
+	else if cleanValue < 0 then
+		return cleanValue as text
+	else
+		return "0"
+	end if
+end explicitlySignReversedAmount
 
 on roundToTwoDecimals(num)
 	return (round (num * 100)) / 100
