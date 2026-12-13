@@ -48,8 +48,8 @@ end if
 
 set txCount to 0
 set isInsideTx to false
-set expectedTotal to 0.0
-set runningSplitSum to 0.0
+set expectedTotal to 0
+set runningSplitSum to 0
 set currentTxDate to ""
 set currentTxPayee to ""
 
@@ -78,11 +78,16 @@ repeat with i from 1 to totalRows
 		
 		set currentTxDate to item 2 of currentRow
 		set currentTxPayee to item 3 of currentRow
-		set expectedTotal to my cleanNumericString(item 4 of currentRow)
+		try
+			set expectedTotal to my amountInCents(item 4 of currentRow)
+		on error errMsg
+			display dialog "Invalid transaction amount at instruction row " & i & ": " & errMsg
+			return
+		end try
 		set currentTxMemo to item 5 of currentRow
 		
 		set splitCount to 0
-		set runningSplitSum to 0.0
+		set runningSplitSum to 0
 		
 	else if cmd is "Split" then
 		
@@ -104,8 +109,12 @@ repeat with i from 1 to totalRows
 		-- Fixed positions in v2
 		set splitAmtStr to item 3 of currentRow
 		
-		set runningSplitSum to runningSplitSum + ¬
-			(my cleanNumericString(splitAmtStr))
+		try
+			set runningSplitSum to runningSplitSum + (my amountInCents(splitAmtStr))
+		on error errMsg
+			display dialog "Invalid split amount at instruction row " & i & ": " & errMsg
+			return
+		end try
 		
 	else if cmd is "SaveTransaction" then
 		if splitCount is equal to 0 then
@@ -131,12 +140,10 @@ repeat with i from 1 to totalRows
 			return
 		end if
 		
-		-- Mathematical verification down to the penny
-		-- Rounded to 2 decimals to prevent floating-point micro-variations
-		set diff to (my roundToTwoDecimals(runningSplitSum)) - (my roundToTwoDecimals(expectedTotal))
-		if (abs(diff) > 0.005) then
-			set splitTotalStr to my formatAsCurrency(runningSplitSum)
-			set expectedTotalStr to my formatAsCurrency(expectedTotal)
+		-- Exact comparison in integer cents.
+		if runningSplitSum is not equal to expectedTotal then
+			set splitTotalStr to my formatCents(runningSplitSum)
+			set expectedTotalStr to my formatCents(expectedTotal)
 			
 			display dialog "🛑 Preflight Validation Failed!" & return & return & "Stopped before Transaction " & txCount & " (" & currentTxDate & " - " & currentTxPayee & "):" & return & "Split total " & splitTotalStr & " does not equal expected transaction total " & expectedTotalStr & "." buttons {"OK"} default button 1
 			return
@@ -185,9 +192,6 @@ repeat with targetRow in csvRows
 				-- Skip unused transaction Category field
 				keystroke tab
 				delay 0.2
-				-- Skip unused transaction Transfer field
-				-- keystroke tab
-				delay 0.2
 				keystroke (my explicitlySignReversedAmount(txAmount))
 				keystroke tab
 				delay 0.2
@@ -195,6 +199,10 @@ repeat with targetRow in csvRows
 				delay 0.2
 				keystroke "s" using {command down, option down}
 				delay 0.8
+				-- Navigate past the register Transfer field
+				keystroke tab
+				delay 0.2
+				-- Enter the first split Category field
 				keystroke tab
 				delay 0.2
 			end tell
@@ -278,73 +286,74 @@ display dialog "✅ Data entry automation sequence completed successfully!" & re
 ---------------------------------------------------------------------
 -- HELPER UTILITIES: Numerical Extraction & Text Logic
 ---------------------------------------------------------------------
-on cleanNumericString(valStr)
-	
-	set cleanStr to ""
-	set isAccountingNegative to false
-	
-	if valStr contains "(" and valStr contains ")" then
-		set isAccountingNegative to true
+on amountInCents(valStr)
+	-- Validate US currency notation before removing formatting.
+	set rawAmount to my stripLeadingTrailingSpace(valStr as text)
+	if rawAmount contains return or rawAmount contains linefeed then error "Invalid currency amount: " & valStr
+	set negativeAmount to false
+	if rawAmount starts with "(" and rawAmount ends with ")" then
+		set negativeAmount to true
+		if length of rawAmount < 3 then error "Empty accounting amount."
+		set rawAmount to text 2 thru -2 of rawAmount
+	else if rawAmount starts with "-" or rawAmount starts with "+" then
+		set negativeAmount to rawAmount starts with "-"
+		if length of rawAmount < 2 then error "Missing amount after sign."
+		set rawAmount to text 2 thru -1 of rawAmount
 	end if
-	
-	repeat with i from 1 to count of valStr
-		set c to character i of valStr
-		
-		if c is in "0123456789.-" then
-			set cleanStr to cleanStr & c
+	if rawAmount starts with "$" then
+		if length of rawAmount < 2 then error "Missing amount after currency symbol."
+		set rawAmount to text 2 thru -1 of rawAmount
+	end if
+	-- Accept ungrouped digits or correctly grouped thousands, with up to two decimals.
+	set amountPattern to "^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)([.][0-9]{1,2})?$|^[.][0-9]{1,2}$"
+	try
+		do shell script "/usr/bin/printf '%s' " & quoted form of rawAmount & " | /usr/bin/grep -Eq " & quoted form of amountPattern
+	on error
+		error "Invalid currency amount: " & valStr
+	end try
+	set wholeCents to 0
+	set fractionalDigits to 0
+	set afterDecimal to false
+	repeat with ch in characters of rawAmount
+		set c to contents of ch
+		if c is "." then
+			set afterDecimal to true
+		else if c is not "," then
+			set wholeCents to wholeCents * 10 + (c as integer)
+			if afterDecimal then set fractionalDigits to fractionalDigits + 1
 		end if
 	end repeat
-	
-	if cleanStr is "" then return 0.0
-	
-	set resultValue to cleanStr as real
-	
-	if isAccountingNegative and resultValue > 0 then
-		set resultValue to -resultValue
+	repeat while fractionalDigits < 2
+		set wholeCents to wholeCents * 10
+		set fractionalDigits to fractionalDigits + 1
+	end repeat
+	if negativeAmount then return -wholeCents
+	return wholeCents
+end amountInCents
+
+on formatQuickenAmount(valStr)
+	return my formatCents(my amountInCents(valStr))
+end formatQuickenAmount
+
+on formatCents(centsValue)
+	set signText to "+"
+	if centsValue < 0 then
+		set signText to "-"
+		set centsValue to -centsValue
 	end if
-	
-	return resultValue
-	
-end cleanNumericString
+	set dollarText to (centsValue div 100) as text
+	set centText to (centsValue mod 100) as text
+	if length of centText = 1 then set centText to "0" & centText
+	return signText & dollarText & "." & centText
+end formatCents
 
 on explicitlySignAmount(amountText)
-	set cleanValue to my cleanNumericString(amountText)
-	
-	if cleanValue > 0 then
-		return "+" & (cleanValue as text)
-	else if cleanValue < 0 then
-		return cleanValue as text
-	else
-		return "0"
-	end if
+	return my formatQuickenAmount(amountText)
 end explicitlySignAmount
 
 on explicitlySignReversedAmount(amountText)
-	set cleanValue to my cleanNumericString(amountText)
-	set cleanValue to -cleanValue
-	
-	if cleanValue > 0 then
-		return "+" & (cleanValue as text)
-	else if cleanValue < 0 then
-		return cleanValue as text
-	else
-		return "0"
-	end if
+	return my formatCents(-(my amountInCents(amountText)))
 end explicitlySignReversedAmount
-
-on roundToTwoDecimals(num)
-	return (round (num * 100)) / 100
-end roundToTwoDecimals
-
-on abs(num)
-	if num < 0 then return -num
-	return num
-end abs
-
-on formatAsCurrency(num)
-	set roundedNum to my roundToTwoDecimals(num)
-	return "$" & (roundedNum as text)
-end formatAsCurrency
 
 on trimText(txt)
 	set d to AppleScript's text item delimiters
