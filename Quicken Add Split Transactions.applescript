@@ -16,6 +16,7 @@ set csvRows to {}
 
 -- Pure AppleScript CSV parsing utility loop
 set sourceLineNum to 0
+set headerSeen to false
 
 repeat with aLine in textLines
 	set sourceLineNum to sourceLineNum + 1
@@ -32,7 +33,11 @@ repeat with aLine in textLines
 			
 			-- Ignore rows that were exported by Excel as ",,,"
 			if firstField is not "" then
-				copy rowItems to end of csvRows
+				if not headerSeen and (count of csvRows) is 0 and rowItems is {"Command", "Date", "Payee", "Category", "Amount", "Memo", "Transfer"} then
+					set headerSeen to true
+				else
+					copy rowItems to end of csvRows
+				end if
 			end if
 		end if
 	end if
@@ -47,7 +52,10 @@ if totalRows is equal to 0 then
 end if
 
 set txCount to 0
+set ordinaryTxCount to 0
+set splitTxCount to 0
 set totalSplitCount to 0
+set directTxCount to 0
 set sourcePositiveCents to 0
 set sourceNegativeCents to 0
 set previewRows to {}
@@ -63,9 +71,10 @@ repeat with i from 1 to totalRows
 	
 	if cmd is "NewTransaction" then
 		
-		if (count of currentRow) is not 5 then
+		set fieldCount to count of currentRow
+		if fieldCount is not 5 and fieldCount is not 7 then
 			display dialog "🛑 Invalid NewTransaction row " & i & ¬
-				": expected 5 fields, found " & (count of currentRow) & "."
+				": expected 5 or 7 fields, found " & fieldCount & "."
 			return
 		end if
 		
@@ -78,12 +87,18 @@ repeat with i from 1 to totalRows
 		end if
 		
 		set txCount to txCount + 1
-		set isInsideTx to true
+		if fieldCount is 5 then
+			set isInsideTx to true
+			set amountField to 4
+		else
+			set ordinaryTxCount to ordinaryTxCount + 1
+			set amountField to 5
+		end if
 		
 		set currentTxDate to item 2 of currentRow
 		set currentTxPayee to item 3 of currentRow
 		try
-			set expectedTotal to my amountInCents(item 4 of currentRow)
+			set expectedTotal to my amountInCents(item amountField of currentRow)
 		on error errMsg
 			display dialog "Invalid transaction amount at instruction row " & i & ": " & errMsg
 			return
@@ -94,7 +109,6 @@ repeat with i from 1 to totalRows
 			set sourceNegativeCents to sourceNegativeCents + expectedTotal
 		end if
 		if (count of previewRows) < 3 then copy {currentTxPayee, expectedTotal} to end of previewRows
-		set currentTxMemo to item 5 of currentRow
 		
 		set splitCount to 0
 		set runningSplitSum to 0
@@ -110,7 +124,7 @@ repeat with i from 1 to totalRows
 		if not isInsideTx then
 			display dialog "🛑 Preflight Validation Failed!" & return & return & ¬
 				"Found an orphan 'Split' command at row " & i & ¬
-				" before any 'NewTransaction' block was declared."
+				" with no active split transaction open."
 			return
 		end if
 		
@@ -160,6 +174,13 @@ repeat with i from 1 to totalRows
 			return
 		end if
 		
+		-- Quicken collapses single-split transactions
+		-- into ordinary register transactions.
+		if splitCount is 1 then
+			set ordinaryTxCount to ordinaryTxCount + 1
+		else
+			set splitTxCount to splitTxCount + 1
+		end if
 		set isInsideTx to false
 	else
 		display dialog "🛑 Preflight Validation Failed!" & return & return & "Unknown command identifier structure found: '" & cmd & "' at instruction line " & i & "." buttons {"OK"} default button 1
@@ -177,16 +198,22 @@ end if
 -- Confirm the validated import and select the sign convention before touching Quicken.
 set reverseSigns to true
 repeat
-	set previewText to my importPreview(txCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
+	if reverseSigns then
+		set importButton to "🔴 Import Reversed"
+	else
+		set importButton to "🟢 Import Preserved"
+	end if
+	set previewText to my importPreview(txCount, ordinaryTxCount, splitTxCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
 	try
-		set selectedButton to button returned of (display dialog previewText with title "QAST - Import Confirmation" buttons {"Cancel", "Flip Signs", "Import"} default button "Import" cancel button "Cancel")
+	    set selectedButton to button returned of (display dialog previewText with title "QAST - Import Confirmation" buttons {"Cancel", "Flip Signs", importButton} default button importButton cancel button "Cancel")
 	on error number -128
 		return -- No Quicken interaction or archiving on cancellation.
 	end try
-	if selectedButton is "Import" then exit repeat
+	if selectedButton is importButton then exit repeat
+
 	set reverseSigns to not reverseSigns
 end repeat
-
+set uploadStartTime to current date
 
 -- 3. INTERFACE AUTOMATION EXECUTION (Only runs if data passes 100%)
 tell application "Quicken" to activate
@@ -197,42 +224,88 @@ repeat with targetRow in csvRows
 	
 	if commandType is "NewTransaction" then
 		
-		set txDate to item 2 of targetRow
-		set txPayee to item 3 of targetRow
-		set txAmount to item 4 of targetRow
-		set txMemo to item 5 of targetRow
-		
-		set isFirstSplit to true
-		
-		tell application "System Events"
-			tell process "Quicken"
-				keystroke "n" using {command down}
-				delay 0.3
-				keystroke txDate
-				keystroke tab
-				delay 0.2
-				keystroke txPayee
-				keystroke tab
-				delay 0.2
-				-- Skip unused transaction Category field
-				keystroke tab
-				delay 0.2
-				keystroke (my selectedAmount(txAmount, reverseSigns))
-				keystroke tab
-				delay 0.2
-				keystroke txMemo
-				delay 0.2
-				keystroke "s" using {command down, option down}
-				delay 0.8
-				-- Navigate past the register Transfer field
-				keystroke tab
-				delay 0.2
-				-- Enter the first split Category field
-				keystroke tab
-				delay 0.2
+		if (count of targetRow) is 7 then
+			set txDate to item 2 of targetRow
+			set txPayee to item 3 of targetRow
+			set txCategory to item 4 of targetRow
+			set txAmount to item 5 of targetRow
+			set txMemo to item 6 of targetRow
+			set txTransfer to item 7 of targetRow
+			set directTxCount to directTxCount + 1
+			tell application "System Events"
+				tell process "Quicken"
+					keystroke "n" using {command down}
+					delay 0.3
+					keystroke txDate
+					keystroke tab
+					delay 0.2
+					keystroke txPayee
+					-- Clear any payee suggested by Quicken automatch.
+					key code 117
+					keystroke tab
+					delay 0.2
+					-- Clear any category suggested by Quicken for this payee.
+					keystroke "a" using {command down}
+					key code 51
+					if txCategory is not "" then
+						keystroke txCategory
+						-- Clear any category autocompletion suggested by Quicken automatch.
+						key code 117
+					end if
+					keystroke tab
+					delay 0.2
+					keystroke (my selectedAmount(txAmount, reverseSigns))
+					keystroke tab
+					delay 0.2
+					keystroke txMemo
+					keystroke tab
+					delay 0.2
+					if txTransfer is not "" then keystroke txTransfer
+					delay 0.2
+					keystroke return
+				end tell
 			end tell
-		end tell
+			delay 0.6
+		else
+			set txDate to item 2 of targetRow
+			set txPayee to item 3 of targetRow
+			set txAmount to item 4 of targetRow
+			set txMemo to item 5 of targetRow
 		
+			set isFirstSplit to true
+		
+			tell application "System Events"
+				tell process "Quicken"
+					keystroke "n" using {command down}
+					delay 0.3
+					keystroke txDate
+					keystroke tab
+					delay 0.2
+					keystroke txPayee
+					-- Clear any payee suggested by Quicken automatch.
+					key code 117
+					keystroke tab
+					delay 0.2
+					keystroke tab
+					delay 0.2
+					keystroke (my selectedAmount(txAmount, reverseSigns))
+					keystroke tab
+					delay 0.2
+					keystroke txMemo
+					delay 0.2
+					keystroke "s" using {command down, option down}
+					delay 0.8
+					-- Navigate past the register Transfer field
+					keystroke tab
+					delay 0.2
+					-- Enter the first split Category field
+					keystroke tab
+					delay 0.2
+				end tell
+			end tell
+		end if
+		
+
 	else if commandType is "Split" then
 		
 		set splitCategory to item 2 of targetRow
@@ -247,6 +320,8 @@ repeat with targetRow in csvRows
 					delay 0.4
 				end if
 				keystroke splitCategory
+				-- Clear any category autocompletion suggested by Quicken automatch.
+				key code 117
 				keystroke tab
 				delay 0.2
 				keystroke tab
@@ -277,6 +352,7 @@ repeat with targetRow in csvRows
 		delay 0.6
 	end if
 end repeat
+set uploadElapsedSeconds to (current date) - uploadStartTime
 
 
 -- 4. AUTOMATED ARCHIVE CLEANUP (Fires only on successful data processing)
@@ -305,7 +381,9 @@ end try
 
 
 -- 5. SUCCESS NOTIFICATION
-display dialog "✅ Data entry automation sequence completed successfully!" & return & return & "Processed " & txCount & " transactions cleanly into your register. " & archiveStatus buttons {"Finished"} default button 1
+set entryCount to directTxCount + totalSplitCount
+set secondsPerEntry to (round (uploadElapsedSeconds * 100 / entryCount)) / 100
+display dialog "✅ Data entry automation sequence completed successfully!" & return & return & "Processed " & txCount & " transactions cleanly into your register. " & return & "Upload time: " & uploadElapsedSeconds & " seconds." & return & "Average time per entry: " & secondsPerEntry & " seconds." & return & archiveStatus buttons {"Finished"} default button 1
 
 
 ---------------------------------------------------------------------
@@ -385,17 +463,17 @@ on selectedAmount(amountText, reverseSigns)
 	return my explicitlySignAmount(amountText)
 end selectedAmount
 
-on importPreview(txCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
+on importPreview(txCount, ordinaryTxCount, splitTxCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
 	if reverseSigns then
-		set modeText to "Reverse source signs"
+		set modeText to "🔴 REVERSE SOURCE SIGNS"
 		set depositCents to -sourceNegativeCents
 		set withdrawalCents to -sourcePositiveCents
 	else
-		set modeText to "Preserve source signs"
+		set modeText to "🟢 PRESERVE SOURCE SIGNS"
 		set depositCents to sourcePositiveCents
 		set withdrawalCents to sourceNegativeCents
 	end if
-	set previewText to "Preflight validation successful." & return & "Transactions: " & txCount & " | Split instructions: " & totalSplitCount & return & return
+	set previewText to "Preflight validation successful." & return & "Transactions: " & txCount & return & "Ordinary: " & ordinaryTxCount & " | Split transactions: " & splitTxCount & return & "Split instructions: " & totalSplitCount & return & return
 	set previewText to previewText & "Sign convention: " & modeText & return & return
 	set previewText to previewText & "Source positive: " & my formatCents(sourcePositiveCents) & return & "Source negative: " & my formatCents(sourceNegativeCents) & return & "Source net: " & my formatCents(sourcePositiveCents + sourceNegativeCents) & return & return
 	set previewText to previewText & "Quicken inflows: " & my formatCents(depositCents) & return & "Quicken outflows: " & my formatCents(withdrawalCents) & return & "Quicken net: " & my formatCents(depositCents + withdrawalCents) & return & return
@@ -459,4 +537,3 @@ on stripLeadingTrailingSpace(txt)
 	end repeat
 	return txt
 end stripLeadingTrailingSpace
-
