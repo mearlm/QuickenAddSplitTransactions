@@ -1,0 +1,3 @@
+# AppleScript source files must be UTF-8 plain text.
+*.applescript text eol=lf
+
