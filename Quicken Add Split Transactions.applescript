@@ -47,6 +47,10 @@ if totalRows is equal to 0 then
 end if
 
 set txCount to 0
+set totalSplitCount to 0
+set sourcePositiveCents to 0
+set sourceNegativeCents to 0
+set previewRows to {}
 set isInsideTx to false
 set expectedTotal to 0
 set runningSplitSum to 0
@@ -84,6 +88,12 @@ repeat with i from 1 to totalRows
 			display dialog "Invalid transaction amount at instruction row " & i & ": " & errMsg
 			return
 		end try
+		if expectedTotal > 0 then
+			set sourcePositiveCents to sourcePositiveCents + expectedTotal
+		else
+			set sourceNegativeCents to sourceNegativeCents + expectedTotal
+		end if
+		if (count of previewRows) < 3 then copy {currentTxPayee, expectedTotal} to end of previewRows
 		set currentTxMemo to item 5 of currentRow
 		
 		set splitCount to 0
@@ -105,6 +115,7 @@ repeat with i from 1 to totalRows
 		end if
 		
 		set splitCount to splitCount + 1
+		set totalSplitCount to totalSplitCount + 1
 		
 		-- Fixed positions in v2
 		set splitAmtStr to item 3 of currentRow
@@ -117,6 +128,10 @@ repeat with i from 1 to totalRows
 		end try
 		
 	else if cmd is "SaveTransaction" then
+		if not isInsideTx then
+			display dialog "🛑 Preflight Validation Failed!" & return & return & "Found an orphan 'SaveTransaction' command at row " & i & " with no active transaction open." buttons {"OK"} default button 1
+			return
+		end if
 		if splitCount is equal to 0 then
 			display dialog "🛑 Preflight Validation Failed!" & return & return & ¬
 				"Transaction #" & txCount & " (" & currentTxDate & " - " & currentTxPayee & ¬
@@ -133,10 +148,6 @@ repeat with i from 1 to totalRows
 			(item 5 of currentRow) is not "" then
 			
 			display dialog "🛑 Invalid SaveTransaction row " & i & ": unexpected data in trailing fields."
-			return
-		end if
-		if not isInsideTx then
-			display dialog "🛑 Preflight Validation Failed!" & return & return & "Found an orphan 'SaveTransaction' command at row " & i & " with no active transaction open." buttons {"OK"} default button 1
 			return
 		end if
 		
@@ -161,6 +172,20 @@ if isInsideTx then
 	display dialog "🛑 Preflight Validation Failed!" & return & return & "The file ended abruptly. The last Transaction #" & txCount & " (" & currentTxDate & ") is missing its closing 'SaveTransaction' instruction." buttons {"OK"} default button 1
 	return
 end if
+
+
+-- Confirm the validated import and select the sign convention before touching Quicken.
+set reverseSigns to true
+repeat
+	set previewText to my importPreview(txCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
+	try
+		set selectedButton to button returned of (display dialog previewText with title "QAST - Import Confirmation" buttons {"Cancel", "Flip Signs", "Import"} default button "Import" cancel button "Cancel")
+	on error number -128
+		return -- No Quicken interaction or archiving on cancellation.
+	end try
+	if selectedButton is "Import" then exit repeat
+	set reverseSigns to not reverseSigns
+end repeat
 
 
 -- 3. INTERFACE AUTOMATION EXECUTION (Only runs if data passes 100%)
@@ -192,7 +217,7 @@ repeat with targetRow in csvRows
 				-- Skip unused transaction Category field
 				keystroke tab
 				delay 0.2
-				keystroke (my explicitlySignReversedAmount(txAmount))
+				keystroke (my selectedAmount(txAmount, reverseSigns))
 				keystroke tab
 				delay 0.2
 				keystroke txMemo
@@ -232,7 +257,7 @@ repeat with targetRow in csvRows
 				end if
 				keystroke tab
 				delay 0.2
-				keystroke (my explicitlySignReversedAmount(splitAmount))
+				keystroke (my selectedAmount(splitAmount, reverseSigns))
 				keystroke tab
 				delay 0.2
 				keystroke splitMemo
@@ -354,6 +379,37 @@ end explicitlySignAmount
 on explicitlySignReversedAmount(amountText)
 	return my formatCents(-(my amountInCents(amountText)))
 end explicitlySignReversedAmount
+
+on selectedAmount(amountText, reverseSigns)
+	if reverseSigns then return my explicitlySignReversedAmount(amountText)
+	return my explicitlySignAmount(amountText)
+end selectedAmount
+
+on importPreview(txCount, totalSplitCount, sourcePositiveCents, sourceNegativeCents, previewRows, reverseSigns)
+	if reverseSigns then
+		set modeText to "Reverse source signs"
+		set depositCents to -sourceNegativeCents
+		set withdrawalCents to -sourcePositiveCents
+	else
+		set modeText to "Preserve source signs"
+		set depositCents to sourcePositiveCents
+		set withdrawalCents to sourceNegativeCents
+	end if
+	set previewText to "Preflight validation successful." & return & "Transactions: " & txCount & " | Split instructions: " & totalSplitCount & return & return
+	set previewText to previewText & "Sign convention: " & modeText & return & return
+	set previewText to previewText & "Source positive: " & my formatCents(sourcePositiveCents) & return & "Source negative: " & my formatCents(sourceNegativeCents) & return & "Source net: " & my formatCents(sourcePositiveCents + sourceNegativeCents) & return & return
+	set previewText to previewText & "Quicken inflows: " & my formatCents(depositCents) & return & "Quicken outflows: " & my formatCents(withdrawalCents) & return & "Quicken net: " & my formatCents(depositCents + withdrawalCents) & return & return
+	set previewText to previewText & "First transactions (source to Quicken):" & return
+	repeat with sampleRow in previewRows
+		set samplePayee to item 1 of sampleRow
+		if length of samplePayee > 35 then set samplePayee to (text 1 thru 32 of samplePayee) & "..."
+		set sampleCents to item 2 of sampleRow
+		set targetCents to sampleCents
+		if reverseSigns then set targetCents to -sampleCents
+		set previewText to previewText & samplePayee & ": " & my formatCents(sampleCents) & " -> " & my formatCents(targetCents) & return
+	end repeat
+	return previewText & return & "Select the Import account in Quicken. Verify register order: Date, Payee, Category, Amount, Memo, Transfer."
+end importPreview
 
 on trimText(txt)
 	set d to AppleScript's text item delimiters
